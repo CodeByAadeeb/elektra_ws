@@ -59,6 +59,14 @@ def generate_launch_description():
         output='screen'
     )
 
+    loop_closure_node = Node(
+        package='elektra_navigation',
+        executable='loop_closure_watcher',
+        name='loop_closure_watcher',
+        output='screen'
+            
+    )
+
     slam_toolbox_launch = IncludeLaunchDescription(
         PythonLaunchDescriptionSource(
             os.path.join(slam_toolbox_share, 'launch', 'online_async_launch.py')
@@ -75,5 +83,6 @@ def generate_launch_description():
         joint_state_publisher_node,
         rviz_node,
         laptop_listener_node,
+        loop_closure_node,
         slam_toolbox_launch
     ])

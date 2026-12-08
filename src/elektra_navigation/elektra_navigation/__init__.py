@@ -39,6 +39,14 @@ class CmdVelPublisher(Node):
         self.scan_sub = self.create_subscription(LaserScan, '/scan', self.scan_callback, 10)
         self.scan_pub = self.create_publisher(LaserScan, '/scan_synced', 10)
 
+        # slam_toolbox silently drops its 2nd-4th scans ("initial stabilization", scan_ctr < 5).
+        # Burn those 3 counter values with copies of scan #1, spaced out because slam_toolbox's
+        # scan_queue_size is 1 (a burst would be dropped before it is ever counted).
+        self.scans_seen = 0
+        self.burn_left = 0
+        self.burn_msg = None
+        self.burn_timer = self.create_timer(0.3, self.burn_callback)
+
         # Cached joint names and latest positions
         self.servo_name = 'vl53l0x_joint'
         self.left_name = 'left_wheel_joint'
@@ -81,6 +89,17 @@ class CmdVelPublisher(Node):
     def scan_callback(self, msg: LaserScan):
         msg.header.stamp = self.get_clock().now().to_msg()
         self.scan_pub.publish(msg)
+        self.scans_seen += 1
+        if self.scans_seen == 1:
+            self.burn_msg = msg
+            self.burn_left = 3
+
+    def burn_callback(self):
+        if self.burn_left <= 0 or self.burn_msg is None:
+            return
+        self.burn_msg.header.stamp = self.get_clock().now().to_msg()
+        self.scan_pub.publish(self.burn_msg)
+        self.burn_left -= 1
 
     def _publish_odom_and_tf(self, now, vx: float, vyaw: float):
         stamp_msg = now.to_msg()
