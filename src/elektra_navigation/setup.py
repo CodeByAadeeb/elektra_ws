@@ -26,6 +26,7 @@ setup(
         'console_scripts': [
             'laptop_listener = elektra_navigation.__init__:main',
             'loop_closure_watcher = elektra_navigation.loop_closure_watcher:main',
+            'weed_detector = elektra_navigation.yolo_weed_detector:main',
         ],
     },
 )

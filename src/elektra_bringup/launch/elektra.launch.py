@@ -63,9 +63,21 @@ def generate_launch_description():
         package='elektra_navigation',
         executable='loop_closure_watcher',
         name='loop_closure_watcher',
-        output='screen'
+        output='screen',
+        parameters=[{
+            'loop_radius' : 1.0,
+            'min_chain' : 3,
+        }]
             
     )
+
+    weed_detector_node = Node(
+        package='elektra_navigation',
+        executable='weed_detector',
+        name='weed_detector',
+        output='screen'
+    )
+
 
     slam_toolbox_launch = IncludeLaunchDescription(
         PythonLaunchDescriptionSource(
@@ -84,5 +96,6 @@ def generate_launch_description():
         rviz_node,
         laptop_listener_node,
         loop_closure_node,
+        weed_detector_node,
         slam_toolbox_launch
     ])

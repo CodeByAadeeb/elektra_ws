@@ -109,28 +109,35 @@
   </collision>
 </link>
 
-<joint name="Rigid 11" type="fixed">
+<joint name="camera_joint" type="fixed">
   <origin xyz="-0.0255 0.069 0.14336" rpy="0 0 0"/>
   <parent link="base_link"/>
   <child link="camera_link_1"/>
 </joint>
-
-<joint name="Revolute 12" type="revolute">
+<!--
+<joint name="vl53l0x_joint" type="revolute">
   <origin xyz="0.055 0.0 0.11095" rpy="0 0 0"/>
   <parent link="base_link"/>
   <child link="vl53l0x_1"/>
   <axis xyz="0.0 0.0 1.0"/>
   <limit upper="-1.5708" lower="1.5708" effort="100" velocity="100"/>
 </joint>
+-->
 
-<joint name="Revolute 13" type="continuous">
+<joint name="vl53l0x_joint" type="fixed">
+  <origin xyz="0.055 0.0 0.11095" rpy="0 0 0"/>
+  <parent link="base_link"/>
+  <child link="vl53l0x_1"/>
+</joint>
+
+<joint name="right_wheel_joint" type="continuous">
   <origin xyz="0.0 0.15007 0.03325" rpy="0 0 0"/>
   <parent link="base_link"/>
   <child link="right_wheel_link_1"/>
   <axis xyz="0.0 1.0 0.0"/>
 </joint>
 
-<joint name="Revolute 14" type="continuous">
+<joint name="left_wheel_joint" type="continuous">
   <origin xyz="0.0 -0.15007 0.03325" rpy="0 0 0"/>
   <parent link="base_link"/>
   <child link="left_wheel_link_1"/>

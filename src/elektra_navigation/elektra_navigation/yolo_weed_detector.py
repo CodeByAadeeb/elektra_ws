@@ -24,7 +24,7 @@ class WeedDetectorNode(Node):
         super().__init__('weed_detector_node')
 
         # --- Parameters (tune these to your setup) ---
-        self.declare_parameter('ip_webcam_base_url', 'http://100.122.225.203:8080')
+        self.declare_parameter('ip_webcam_base_url', 'http://10.64.86.172:8080')
         self.declare_parameter('model_path', '/home/codebyaadeeb/weed_models/best.pt')
         self.declare_parameter('conf_threshold', 0.45)
         self.declare_parameter('target_class_name', '')  # Leave empty to accept all classes in model
@@ -39,7 +39,7 @@ class WeedDetectorNode(Node):
 
         # Assumed vertical height of camera above ground plane (meters) for ground projection
         self.declare_parameter('camera_height_m', 0.14)
-        self.declare_parameter('process_fps', 8.0)
+        self.declare_parameter('process_fps', 5.0)
         self.declare_parameter('gps_poll_sec', 1.0)
         self.declare_parameter('min_marker_separation_m', 0.35)
 
