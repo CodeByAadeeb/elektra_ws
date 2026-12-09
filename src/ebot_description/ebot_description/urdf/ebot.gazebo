@@ -11,21 +11,28 @@
   <gravity>true</gravity>
 </gazebo>
 
-<gazebo reference="left_wheel_link_1_1_1">
+<gazebo reference="camera_link_1">
   <material>${body_color}</material>
   <mu1>0.2</mu1>
   <mu2>0.2</mu2>
   <self_collide>true</self_collide>
 </gazebo>
 
-<gazebo reference="right_wheel_link_1_1_1">
+<gazebo reference="vl53l0x_1">
   <material>${body_color}</material>
   <mu1>0.2</mu1>
   <mu2>0.2</mu2>
   <self_collide>true</self_collide>
 </gazebo>
 
-<gazebo reference="vl53l0x_1_1">
+<gazebo reference="right_wheel_link_1">
+  <material>${body_color}</material>
+  <mu1>0.2</mu1>
+  <mu2>0.2</mu2>
+  <self_collide>true</self_collide>
+</gazebo>
+
+<gazebo reference="left_wheel_link_1">
   <material>${body_color}</material>
   <mu1>0.2</mu1>
   <mu2>0.2</mu2>

@@ -1,0 +1,140 @@
+<?xml version="1.0" ?>
+<robot name="ebot" xmlns:xacro="http://www.ros.org/wiki/xacro">
+
+<xacro:include filename="$(find ebot_description)/urdf/materials.xacro" />
+<xacro:include filename="$(find ebot_description)/urdf/ebot.ros2control" />
+<xacro:include filename="$(find ebot_description)/urdf/ebot.gazebo" />
+<link name="base_link">
+  <inertial>
+    <origin xyz="0.00026192943493078967 0.000387640660913831 0.05069298892430283" rpy="0 0 0"/>
+    <mass value="2.6070261510623323"/>
+    <inertia ixx="0.008866" iyy="0.008838" izz="0.015743" ixy="2.6e-05" iyz="-6.3e-05" ixz="-2.5e-05"/>
+  </inertial>
+  <visual>
+    <origin xyz="0 0 0" rpy="0 0 0"/>
+    <geometry>
+      <mesh filename="file://$(find ebot_description)/meshes/base_link.stl" scale="0.001 0.001 0.001"/>
+    </geometry>
+    <material name="silver"/>
+  </visual>
+  <collision>
+    <origin xyz="0 0 0" rpy="0 0 0"/>
+    <geometry>
+      <mesh filename="file://$(find ebot_description)/meshes/base_link.stl" scale="0.001 0.001 0.001"/>
+    </geometry>
+  </collision>
+</link>
+
+<link name="camera_link_1">
+  <inertial>
+    <origin xyz="0.0003922954786392194 -1.3877787807814457e-17 0.004984323867481016" rpy="0 0 0"/>
+    <mass value="0.017717115955702946"/>
+    <inertia ixx="0.0" iyy="0.0" izz="1e-06" ixy="0.0" iyz="-0.0" ixz="0.0"/>
+  </inertial>
+  <visual>
+    <origin xyz="0.0255 -0.069 -0.14336" rpy="0 0 0"/>
+    <geometry>
+      <mesh filename="file://$(find ebot_description)/meshes/camera_link_1.stl" scale="0.001 0.001 0.001"/>
+    </geometry>
+    <material name="silver"/>
+  </visual>
+  <collision>
+    <origin xyz="0.0255 -0.069 -0.14336" rpy="0 0 0"/>
+    <geometry>
+      <mesh filename="file://$(find ebot_description)/meshes/camera_link_1.stl" scale="0.001 0.001 0.001"/>
+    </geometry>
+  </collision>
+</link>
+
+<link name="vl53l0x_1">
+  <inertial>
+    <origin xyz="0.0 0.0 0.010000000000000009" rpy="0 0 0"/>
+    <mass value="0.01104"/>
+    <inertia ixx="1e-06" iyy="1e-06" izz="1e-06" ixy="0.0" iyz="0.0" ixz="-0.0"/>
+  </inertial>
+  <visual>
+    <origin xyz="-0.055 -0.0 -0.11095" rpy="0 0 0"/>
+    <geometry>
+      <mesh filename="file://$(find ebot_description)/meshes/vl53l0x_1.stl" scale="0.001 0.001 0.001"/>
+    </geometry>
+    <material name="silver"/>
+  </visual>
+  <collision>
+    <origin xyz="-0.055 -0.0 -0.11095" rpy="0 0 0"/>
+    <geometry>
+      <mesh filename="file://$(find ebot_description)/meshes/vl53l0x_1.stl" scale="0.001 0.001 0.001"/>
+    </geometry>
+  </collision>
+</link>
+
+<link name="right_wheel_link_1">
+  <inertial>
+    <origin xyz="-5.2794092010179673e-17 0.012400371491246703 -6.938893903907228e-18" rpy="0 0 0"/>
+    <mass value="0.08010650817573788"/>
+    <inertia ixx="2.6e-05" iyy="4.4e-05" izz="2.6e-05" ixy="0.0" iyz="-0.0" ixz="0.0"/>
+  </inertial>
+  <visual>
+    <origin xyz="0.0 -0.15007 -0.03325" rpy="0 0 0"/>
+    <geometry>
+      <mesh filename="file://$(find ebot_description)/meshes/right_wheel_link_1.stl" scale="0.001 0.001 0.001"/>
+    </geometry>
+    <material name="silver"/>
+  </visual>
+  <collision>
+    <origin xyz="0.0 -0.15007 -0.03325" rpy="0 0 0"/>
+    <geometry>
+      <mesh filename="file://$(find ebot_description)/meshes/right_wheel_link_1.stl" scale="0.001 0.001 0.001"/>
+    </geometry>
+  </collision>
+</link>
+
+<link name="left_wheel_link_1">
+  <inertial>
+    <origin xyz="1.3198523002544937e-17 -0.012400371491246648 0.0" rpy="0 0 0"/>
+    <mass value="0.08010650817573776"/>
+    <inertia ixx="2.6e-05" iyy="4.4e-05" izz="2.6e-05" ixy="0.0" iyz="0.0" ixz="-0.0"/>
+  </inertial>
+  <visual>
+    <origin xyz="-0.0 0.15007 -0.03325" rpy="0 0 0"/>
+    <geometry>
+      <mesh filename="file://$(find ebot_description)/meshes/left_wheel_link_1.stl" scale="0.001 0.001 0.001"/>
+    </geometry>
+    <material name="silver"/>
+  </visual>
+  <collision>
+    <origin xyz="-0.0 0.15007 -0.03325" rpy="0 0 0"/>
+    <geometry>
+      <mesh filename="file://$(find ebot_description)/meshes/left_wheel_link_1.stl" scale="0.001 0.001 0.001"/>
+    </geometry>
+  </collision>
+</link>
+
+<joint name="Rigid 11" type="fixed">
+  <origin xyz="-0.0255 0.069 0.14336" rpy="0 0 0"/>
+  <parent link="base_link"/>
+  <child link="camera_link_1"/>
+</joint>
+
+<joint name="Revolute 12" type="revolute">
+  <origin xyz="0.055 0.0 0.11095" rpy="0 0 0"/>
+  <parent link="base_link"/>
+  <child link="vl53l0x_1"/>
+  <axis xyz="0.0 0.0 1.0"/>
+  <limit upper="-1.5708" lower="1.5708" effort="100" velocity="100"/>
+</joint>
+
+<joint name="Revolute 13" type="continuous">
+  <origin xyz="0.0 0.15007 0.03325" rpy="0 0 0"/>
+  <parent link="base_link"/>
+  <child link="right_wheel_link_1"/>
+  <axis xyz="0.0 1.0 0.0"/>
+</joint>
+
+<joint name="Revolute 14" type="continuous">
+  <origin xyz="0.0 -0.15007 0.03325" rpy="0 0 0"/>
+  <parent link="base_link"/>
+  <child link="left_wheel_link_1"/>
+  <axis xyz="0.0 -1.0 0.0"/>
+</joint>
+
+</robot>

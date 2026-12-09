@@ -33,7 +33,7 @@ slam_toolbox:
 
     # General Parameters
     use_scan_matching: true
-    use_scan_barycenter: true
+    use_scan_barycenter: false
     minimum_travel_distance: 0.03
     minimum_travel_heading: 0.04
     check_min_dist_and_heading_precisely: true
@@ -46,7 +46,7 @@ slam_toolbox:
 
     # Loop Closure Parameters (LOOSE + Wide Angle Search)
     do_loop_closing: true 
-    loop_search_maximum_distance: 4.0
+    loop_search_maximum_distance: 1.0
     loop_match_minimum_chain_size: 3
     loop_match_maximum_variance_coarse: 4.0    # Loose variance gate
     loop_match_minimum_response_coarse: 0.30   # Loose stage-1 threshold
