@@ -11,11 +11,13 @@ import rclpy
 from rclpy.duration import Duration
 from rclpy.node import Node
 from rclpy.time import Time
-from sensor_msgs.msg import Image
 from tf2_geometry_msgs import do_transform_point
 from tf2_ros import Buffer, TransformException, TransformListener
 from ultralytics import YOLO
 from visualization_msgs.msg import Marker, MarkerArray
+from sensor_msgs.msg import Image, JointState
+from datetime import datetime
+import json
 
 
 def _nmea_latlon_to_deg(raw_val: str, hemisphere: str):
@@ -39,12 +41,18 @@ class WeedDetectorNode(Node):
 
         # --- Parameters (tune these to your setup) ---
         self.declare_parameter('ip_webcam_base_url', 'http://10.64.86.172:8080')
-        self.declare_parameter('model_path', '/home/codebyaadeeb/Downloads/corn_weed_best.pt')
-        self.declare_parameter('device', 'GPU')
+        self.declare_parameter('model_path', '/home/codebyaadeeb/weed_models/best_openvino_model')
+        self.declare_parameter('device', 'cpu')
         self.declare_parameter('conf_threshold', 0.45)
         self.declare_parameter('target_class_name', '')  # Leave empty to accept all classes in model
         self.declare_parameter('camera_frame', 'camera_link')
         self.declare_parameter('world_frame', 'odom')
+        self.declare_parameter('robot_base_frame', 'base_link')
+        self.declare_parameter('marker_z_offset_m', 0.25)
+        self.declare_parameter('encoder_topic', '/encoders')
+        self.declare_parameter('stationary_hold_sec', 1.2)
+        self.declare_parameter('wheel_vel_threshold', 0.08)
+        self.declare_parameter('encoder_epsilon', 1e-3)
 
         # Share GPS (NMEA over TCP from phone hotspot)
         self.declare_parameter('gps_host', '10.64.86.172')
@@ -54,7 +62,7 @@ class WeedDetectorNode(Node):
         # Evidence snapshots per added marker
         self.declare_parameter('save_snapshots', True)
         self.declare_parameter('snapshot_dir', '/tmp/weed_snapshots')
-        self.declare_parameter('ignored_class_substrings', ['crop'])
+        
 
         # Camera intrinsics (replace with your phone's calibrated values)
         self.declare_parameter('fx', 3297.0)
@@ -73,8 +81,6 @@ class WeedDetectorNode(Node):
         self.device = str(self.get_parameter('device').value)
         self.conf_threshold = float(self.get_parameter('conf_threshold').value)
         self.target_class = str(self.get_parameter('target_class_name').value).strip().lower()
-        raw_ignored = self.get_parameter('ignored_class_substrings').value
-        self.ignored_classes = [str(s).strip().lower() for s in raw_ignored if str(s).strip()]
         self.camera_frame = str(self.get_parameter('camera_frame').value)
         self.world_frame = str(self.get_parameter('world_frame').value)
 
@@ -83,9 +89,12 @@ class WeedDetectorNode(Node):
         self.gps_reconnect_sec = max(0.5, float(self.get_parameter('gps_reconnect_sec').value))
 
         self.save_snapshots = bool(self.get_parameter('save_snapshots').value)
-        self.snapshot_dir = str(self.get_parameter('snapshot_dir').value)
+        base_snapshot_dir = str(self.get_parameter('snapshot_dir').value)
+        run_stamp = datetime.now().strftime('run_%Y%m%d_%H%M%S')
+        self.snapshot_dir = os.path.join(base_snapshot_dir, run_stamp)
         if self.save_snapshots:
             os.makedirs(self.snapshot_dir, exist_ok=True)
+            self.get_logger().info(f'Saving marker frames to: {self.snapshot_dir}')
 
         self.fx = float(self.get_parameter('fx').value)
         self.fy = float(self.get_parameter('fy').value)
@@ -93,6 +102,12 @@ class WeedDetectorNode(Node):
         self.cy = float(self.get_parameter('cy').value)
         self.camera_height = float(self.get_parameter('camera_height_m').value)
         self.min_sep = float(self.get_parameter('min_marker_separation_m').value)
+        self.robot_base_frame = str(self.get_parameter('robot_base_frame').value)
+        self.marker_z_offset = float(self.get_parameter('marker_z_offset_m').value)
+        self.encoder_topic = str(self.get_parameter('encoder_topic').value)
+        self.stationary_hold_sec = float(self.get_parameter('stationary_hold_sec').value)
+        self.encoder_epsilon = float(self.get_parameter('encoder_epsilon').value)
+        self.wheel_vel_threshold = float(self.get_parameter('wheel_vel_threshold').value)
 
         # --- Publishers & TF2 ---
         self.raw_pub = self.create_publisher(Image, '/camera/image_raw', 5)
@@ -117,7 +132,19 @@ class WeedDetectorNode(Node):
 
         self.marker_array = MarkerArray()
         self.next_marker_id = 1
+        self.next_weed_num = 1
         self.placed_points_xy = []  # Avoid spamming duplicate markers on the same weed
+
+        self.encoder_lock = threading.Lock()
+        self.last_encoder_vals = None
+        self.stationary_since = None
+
+        self.encoder_sub = self.create_subscription(
+            JointState,
+            self.encoder_topic,
+            self._encoder_callback,
+            10,
+        )
 
         period = 1.0 / max(1.0, float(self.get_parameter('process_fps').value))
         self.vision_timer = self.create_timer(period, self.vision_callback)
@@ -197,25 +224,25 @@ class WeedDetectorNode(Node):
         scale = z_dist / z_dir
         return (x_dir * scale, y_dir * scale, z_dist)
 
-    def _transform_to_world(self, cam_xyz, stamp):
+    def _transform_to_world(self, local_xyz, stamp):
         pt = PointStamped()
         pt.header.stamp = stamp
-        pt.header.frame_id = self.camera_frame
-        pt.point.x = float(cam_xyz[0])
-        pt.point.y = float(cam_xyz[1])
-        pt.point.z = float(cam_xyz[2])
+        pt.header.frame_id = self.robot_base_frame
+        pt.point.x = float(local_xyz[0])
+        pt.point.y = float(local_xyz[1])
+        pt.point.z = float(local_xyz[2])
 
         try:
             transform = self.tf_buffer.lookup_transform(
                 self.world_frame,
-                self.camera_frame,
+                self.robot_base_frame,
                 Time(),
                 timeout=Duration(seconds=0.15),
             )
             world_pt = do_transform_point(pt, transform)
             return (world_pt.point.x, world_pt.point.y, world_pt.point.z)
         except TransformException as ex:
-            self.get_logger().debug(f'TF lookup skipped ({self.camera_frame} -> {self.world_frame}): {ex}')
+            self.get_logger().debug(f'TF lookup skipped ({self.robot_base_frame} -> {self.world_frame}): {ex}')
             return None
 
     def _is_too_close_to_existing(self, x: float, y: float) -> bool:
@@ -224,23 +251,85 @@ class WeedDetectorNode(Node):
                 return True
         return False
 
-    def _save_marker_snapshot(self, annotated_frame, marker_id: int, label: str, geo_str: str):
-        if not self.save_snapshots or annotated_frame is None:
+    def _encoder_callback(self, msg: JointState):
+        target_joints = ('left_wheel_joint', 'right_wheel_joint')
+        indices = []
+        for jname in target_joints:
+            if jname in msg.name:
+                indices.append(msg.name.index(jname))
+
+        if not indices and len(msg.position) >= 2:
+            indices = [0, 1]
+        if not indices:
             return
-        snap = annotated_frame.copy()
-        header_text = f'ID #{marker_id} | {label} | {geo_str}'
-        cv2.putText(
-            snap,
-            header_text,
-            (12, 28),
-            cv2.FONT_HERSHEY_SIMPLEX,
-            0.7,
-            (0, 255, 255),
-            2,
-            cv2.LINE_AA,
-        )
-        out_path = os.path.join(self.snapshot_dir, f'weed_id_{marker_id}.jpg')
-        cv2.imwrite(out_path, snap)
+
+        pos_vals = tuple(float(msg.position[i]) for i in indices if i < len(msg.position))
+        vel_vals = tuple(abs(float(msg.velocity[i])) for i in indices if i < len(msg.velocity))
+
+        if len(pos_vals) != len(indices):
+            return
+
+        now = time.monotonic()
+        with self.encoder_lock:
+            pos_moved = (
+                self.last_encoder_vals is not None
+                and len(pos_vals) == len(self.last_encoder_vals)
+                and any(abs(a - b) > self.encoder_epsilon for a, b in zip(pos_vals, self.last_encoder_vals))
+            )
+            vel_moving = any(v > self.wheel_vel_threshold for v in vel_vals)
+            self.last_encoder_vals = pos_vals
+
+            if pos_moved or vel_moving:
+                self.stationary_since = None
+            elif self.stationary_since is None:
+                self.stationary_since = now
+
+    def _is_robot_settled(self) -> bool:
+        with self.encoder_lock:
+            if self.stationary_since is None:
+                return False
+            return (time.monotonic() - self.stationary_since) >= self.stationary_hold_sec
+
+    def _save_marker_snapshot(
+            self,
+            annotated_frame,
+            weed_num: int,
+            label: str,
+            geo_str: str,
+            gps_tuple=None,
+            world_xyz=None,
+        ):
+            if not self.save_snapshots or annotated_frame is None:
+                return
+            snap = annotated_frame.copy()
+            header_text = f'ID #{weed_num} | {label} | {geo_str}'
+            cv2.putText(
+                snap,
+                header_text,
+                (12, 28),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.7,
+                (0, 255, 255),
+                2,
+                cv2.LINE_AA,
+            )
+            filename = f'weed_{weed_num}.jpg'
+            out_path = os.path.join(self.snapshot_dir, filename)
+            cv2.imwrite(out_path, snap)
+
+            record = {
+                'id': weed_num,
+                'image': filename,
+                'label': label,
+                'lat': gps_tuple[0] if gps_tuple is not None else None,
+                'lon': gps_tuple[1] if gps_tuple is not None else None,
+                'odom_x': world_xyz[0] if world_xyz is not None else None,
+                'odom_y': world_xyz[1] if world_xyz is not None else None,
+                'odom_z': world_xyz[2] if world_xyz is not None else None,
+            }
+            log_path = os.path.join(self.snapshot_dir, 'detections.jsonl')
+            with open(log_path, 'a', encoding='utf-8') as f:
+                f.write(json.dumps(record) + '\n')
 
     def _append_weed_markers(self, wx: float, wy: float, wz: float, label: str, gps_tuple, annotated_frame):
         if self._is_too_close_to_existing(wx, wy):
@@ -248,12 +337,14 @@ class WeedDetectorNode(Node):
 
         self.placed_points_xy.append((wx, wy))
         if gps_tuple is not None:
-            geo_str = f'{gps_tuple[0]:.6f}, {gps_tuple[1]:.6f}'
+            geo_str = f'{gps_tuple[0]:.6f},{gps_tuple[1]:.6f}'
         else:
             geo_str = 'GPS: N/A'
 
         marker_id = self.next_marker_id
         self.next_marker_id += 2
+        weed_num = self.next_weed_num
+        self.next_weed_num += 1
         zero_stamp = rclpy.time.Time().to_msg()
 
         # 1. Marker at detected position
@@ -286,18 +377,18 @@ class WeedDetectorNode(Node):
         text_marker.action = Marker.ADD
         text_marker.pose.position.x = float(wx)
         text_marker.pose.position.y = float(wy)
-        text_marker.pose.position.z = float(wz) + 0.14
+        text_marker.pose.position.z = float(wz) + 0.10
         text_marker.pose.orientation.w = 1.0
-        text_marker.scale.z = 0.03
+        text_marker.scale.z = 0.08
         text_marker.color.r = 1.0
         text_marker.color.g = 1.0
         text_marker.color.b = 1.0
         text_marker.color.a = 1.0
-        text_marker.text = f'#{marker_id} {label} [{geo_str}]'
+        text_marker.text = f'#{weed_num}:{label}\n{geo_str}'
 
         self.marker_array.markers.append(sphere)
         self.marker_array.markers.append(text_marker)
-        self._save_marker_snapshot(annotated_frame, marker_id, label, geo_str)
+        self._save_marker_snapshot(annotated_frame, weed_num, label, geo_str, gps_tuple=gps_tuple, world_xyz=(wx, wy, wz),)
         return True
 
     def vision_callback(self):
@@ -322,6 +413,13 @@ class WeedDetectorNode(Node):
         with self.gps_lock:
             gps_snapshot = self.latest_gps
 
+        if not self._is_robot_settled():
+            annot_msg = self.bridge.cv2_to_imgmsg(frame, encoding='bgr8')
+            annot_msg.header.stamp = stamp
+            annot_msg.header.frame_id = self.camera_frame
+            self.annot_pub.publish(annot_msg)
+            return
+
         # Run YOLO inference
         results = self.model(frame, conf=self.conf_threshold, device=self.device, verbose=False)
         annotated = frame.copy()
@@ -334,20 +432,17 @@ class WeedDetectorNode(Node):
             for box in r.boxes:
                 cls_id = int(box.cls[0].item())
                 cls_name = str(names.get(cls_id, cls_id))
-                cls_lower = cls_name.lower()
-                if self.target_class and self.target_class not in cls_lower:
-                    continue
-
-                is_weed = not any(sub in cls_lower for sub in self.ignored_classes)
-                box_color = (0, 0, 255) if is_weed else (0, 200, 0)  # Red for weeds, green for crop
                 conf = float(box.conf[0].item())
+
+                if self.target_class and self.target_class not in cls_name.lower():
+                    continue
 
                 x1, y1, x2, y2 = box.xyxy[0].tolist()
                 u_center = 0.5 * (x1 + x2)
                 v_bottom = y2  # Bottom of bounding box sits closer to ground contact
 
-                # Draw colored box (red for weed, green for crop) and geotag text
-                cv2.rectangle(annotated, (int(x1), int(y1)), (int(x2), int(y2)), box_color, 2)
+                # Draw red box and geotag text on annotated frame
+                cv2.rectangle(annotated, (int(x1), int(y1)), (int(x2), int(y2)), (0, 0, 255), 2)
                 gps_txt = (
                     f'{gps_snapshot[0]:.5f},{gps_snapshot[1]:.5f}'
                     if gps_snapshot is not None else 'NO GPS'
@@ -358,20 +453,19 @@ class WeedDetectorNode(Node):
                     (int(x1), max(20, int(y1) - 8)),
                     cv2.FONT_HERSHEY_SIMPLEX,
                     0.5,
-                    box_color,
+                    (0, 0, 255),
                     2,
                 )
 
-                if is_weed:
-                    cam_xyz = self._pixel_to_ground_camera_point(u_center, v_bottom)
-                    if cam_xyz is not None:
-                        world_xyz = self._transform_to_world(cam_xyz, stamp)
-                        if world_xyz is not None:
-                            if self._append_weed_markers(
-                                world_xyz[0], world_xyz[1], world_xyz[2],
-                                cls_name, gps_snapshot, annotated,
-                            ):
-                                marker_added = True
+                if self._is_robot_settled():
+                    robot_xyz = self._transform_to_world((0.0, 0.0, 0.0), stamp)
+                    if robot_xyz is not None:
+                        marker_z = robot_xyz[2] + self.marker_z_offset
+                        if self._append_weed_markers(
+                            robot_xyz[0], robot_xyz[1], marker_z,
+                            cls_name, gps_snapshot, annotated,
+                        ):
+                            marker_added = True
 
         if marker_added:
             self.marker_pub.publish(self.marker_array)
