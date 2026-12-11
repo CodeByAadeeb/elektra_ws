@@ -1,13 +1,12 @@
 import math
+import os
+import socket
 import threading
 import time
-import urllib.request
-import json
 
 import cv2
 from cv_bridge import CvBridge
 from geometry_msgs.msg import PointStamped
-import numpy as np
 import rclpy
 from rclpy.duration import Duration
 from rclpy.node import Node
@@ -17,6 +16,20 @@ from tf2_geometry_msgs import do_transform_point
 from tf2_ros import Buffer, TransformException, TransformListener
 from ultralytics import YOLO
 from visualization_msgs.msg import Marker, MarkerArray
+
+
+def _nmea_latlon_to_deg(raw_val: str, hemisphere: str):
+    """Convert NMEA ddmm.mmmm (lat) or dddmm.mmmm (lon) to signed decimal degrees."""
+    if not raw_val or hemisphere not in ('N', 'S', 'E', 'W'):
+        return None
+    try:
+        deg_len = 2 if hemisphere in ('N', 'S') else 3
+        degrees = float(raw_val[:deg_len])
+        minutes = float(raw_val[deg_len:])
+        decimal = degrees + (minutes / 60.0)
+        return -decimal if hemisphere in ('S', 'W') else decimal
+    except ValueError:
+        return None
 
 
 class WeedDetectorNode(Node):
@@ -33,6 +46,15 @@ class WeedDetectorNode(Node):
         self.declare_parameter('camera_frame', 'camera_link')
         self.declare_parameter('world_frame', 'odom')
 
+        # Share GPS (NMEA over TCP from phone hotspot)
+        self.declare_parameter('gps_host', '10.64.86.172')
+        self.declare_parameter('gps_port', 10110)
+        self.declare_parameter('gps_reconnect_sec', 1.5)
+
+        # Evidence snapshots per added marker
+        self.declare_parameter('save_snapshots', True)
+        self.declare_parameter('snapshot_dir', '/tmp/weed_snapshots')
+
         # Camera intrinsics (replace with your phone's calibrated values)
         self.declare_parameter('fx', 3297.0)
         self.declare_parameter('fy', 3297.0)
@@ -42,18 +64,25 @@ class WeedDetectorNode(Node):
         # Assumed vertical height of camera above ground plane (meters) for ground projection
         self.declare_parameter('camera_height_m', 0.14)
         self.declare_parameter('process_fps', 5.0)
-        self.declare_parameter('gps_poll_sec', 1.0)
         self.declare_parameter('min_marker_separation_m', 0.35)
 
-        base_url = self.get_parameter('ip_webcam_base_url').value.rstrip('/')
+        base_url = str(self.get_parameter('ip_webcam_base_url').value).rstrip('/')
         self.video_url = f'{base_url}/video'
-        self.sensors_url = f'{base_url}/sensors.json?sense=gps'
-        model_path = self.get_parameter('model_path').value
+        model_path = str(self.get_parameter('model_path').value)
         self.device = str(self.get_parameter('device').value)
         self.conf_threshold = float(self.get_parameter('conf_threshold').value)
-        self.target_class = self.get_parameter('target_class_name').value.strip().lower()
-        self.camera_frame = self.get_parameter('camera_frame').value
-        self.world_frame = self.get_parameter('world_frame').value
+        self.target_class = str(self.get_parameter('target_class_name').value).strip().lower()
+        self.camera_frame = str(self.get_parameter('camera_frame').value)
+        self.world_frame = str(self.get_parameter('world_frame').value)
+
+        self.gps_host = str(self.get_parameter('gps_host').value).strip()
+        self.gps_port = int(self.get_parameter('gps_port').value)
+        self.gps_reconnect_sec = max(0.5, float(self.get_parameter('gps_reconnect_sec').value))
+
+        self.save_snapshots = bool(self.get_parameter('save_snapshots').value)
+        self.snapshot_dir = str(self.get_parameter('snapshot_dir').value)
+        if self.save_snapshots:
+            os.makedirs(self.snapshot_dir, exist_ok=True)
 
         self.fx = float(self.get_parameter('fx').value)
         self.fy = float(self.get_parameter('fy').value)
@@ -81,6 +110,7 @@ class WeedDetectorNode(Node):
 
         self.gps_lock = threading.Lock()
         self.latest_gps = None  # Tuple of (lat, lon) or None
+        self._stop_event = threading.Event()
 
         self.marker_array = MarkerArray()
         self.next_marker_id = 1
@@ -89,30 +119,60 @@ class WeedDetectorNode(Node):
         period = 1.0 / max(1.0, float(self.get_parameter('process_fps').value))
         self.vision_timer = self.create_timer(period, self.vision_callback)
 
-        gps_period = max(0.2, float(self.get_parameter('gps_poll_sec').value))
-        self.gps_timer = self.create_timer(gps_period, self.trigger_gps_poll)
+        self.gps_thread = threading.Thread(target=self._gps_tcp_loop, daemon=True)
+        self.gps_thread.start()
 
-    def trigger_gps_poll(self):
-        threading.Thread(target=self._poll_ip_webcam_gps, daemon=True).start()
+    def _parse_nmea_sentence(self, line: str):
+        line = line.strip()
+        if not line.startswith('$'):
+            return
 
-    def _poll_ip_webcam_gps(self):
-        try:
-            with urllib.request.urlopen(self.sensors_url, timeout=0.6) as resp:
-                data = json.loads(resp.read().decode('utf-8'))
-            gps_entry = data.get('gps')
-            if isinstance(gps_entry, dict):
-                samples = gps_entry.get('data', [])
-                if samples:
-                    latest_vals = samples[-1][1]
-                    if isinstance(latest_vals, list) and len(latest_vals) >= 2:
-                        lat = float(latest_vals[0])
-                        lon = float(latest_vals[1])
-                        if not (math.isnan(lat) or math.isnan(lon)):
-                            with self.gps_lock:
-                                self.latest_gps = (lat, lon)
-        except Exception:
-            # Keep previous valid GPS fix or None if GPS is unavailable indoors
-            pass
+        body = line.split('*', 1)[0]
+        parts = body.split(',')
+        talker_msg = parts[0]
+
+        lat = None
+        lon = None
+
+        # $GPGGA or $GNGGA: [2]=lat, [3]=N/S, [4]=lon, [5]=E/W, [6]=fix_quality (0=invalid)
+        if talker_msg.endswith('GGA') and len(parts) > 6:
+            if parts[6].strip() and parts[6].strip() != '0':
+                lat = _nmea_latlon_to_deg(parts[2].strip(), parts[3].strip())
+                lon = _nmea_latlon_to_deg(parts[4].strip(), parts[5].strip())
+
+        # $GPRMC or $GNRMC: [2]=status ('A'=active, 'V'=void), [3]=lat, [4]=N/S, [5]=lon, [6]=E/W
+        elif talker_msg.endswith('RMC') and len(parts) > 6:
+            if parts[2].strip() == 'A':
+                lat = _nmea_latlon_to_deg(parts[3].strip(), parts[4].strip())
+                lon = _nmea_latlon_to_deg(parts[5].strip(), parts[6].strip())
+
+        if lat is not None and lon is not None:
+            if not (math.isnan(lat) or math.isnan(lon)):
+                with self.gps_lock:
+                    self.latest_gps = (lat, lon)
+
+    def _gps_tcp_loop(self):
+        while rclpy.ok() and not self._stop_event.is_set():
+            if not self.gps_host or self.gps_port <= 0:
+                time.sleep(self.gps_reconnect_sec)
+                continue
+            try:
+                with socket.create_connection((self.gps_host, self.gps_port), timeout=3.0) as sock:
+                    sock.settimeout(2.5)
+                    self.get_logger().info(f'Connected to Share GPS TCP at {self.gps_host}:{self.gps_port}')
+                    buf = b''
+                    while rclpy.ok() and not self._stop_event.is_set():
+                        chunk = sock.recv(1024)
+                        if not chunk:
+                            self.get_logger().warn('Share GPS TCP stream closed; reconnecting...')
+                            break
+                        buf += chunk
+                        while b'\n' in buf:
+                            raw_line, buf = buf.split(b'\n', 1)
+                            self._parse_nmea_sentence(raw_line.decode('ascii', errors='ignore'))
+            except OSError as exc:
+                self.get_logger().debug(f'Share GPS TCP ({self.gps_host}:{self.gps_port}) retry: {exc}')
+                time.sleep(self.gps_reconnect_sec)
 
     def _pixel_to_ground_camera_point(self, u: float, v: float):
         """
@@ -121,19 +181,15 @@ class WeedDetectorNode(Node):
         """
         if self.fy <= 1e-6:
             return None
-        # Ray direction in camera optical coordinates
         x_dir = (u - self.cx) / self.fx
         y_dir = (v - self.cy) / self.fy
         z_dir = 1.0
 
-        # For a downward-tilted or level camera at height H above ground,
-        # approximate forward distance Z from vertical ray offset if y_dir > 0.05
         if y_dir > 0.05:
             z_dist = self.camera_height / y_dir
         else:
             z_dist = max(0.3, self.camera_height * 1.5)
 
-        # Clamp to sensible range for hackathon demo
         z_dist = min(max(z_dist, 0.25), 2.5)
         scale = z_dist / z_dir
         return (x_dir * scale, y_dir * scale, z_dist)
@@ -165,9 +221,27 @@ class WeedDetectorNode(Node):
                 return True
         return False
 
-    def _append_weed_markers(self, wx: float, wy: float, wz: float, label: str, gps_tuple, stamp):
-        if self._is_too_close_to_existing(wx, wy):
+    def _save_marker_snapshot(self, annotated_frame, marker_id: int, label: str, geo_str: str):
+        if not self.save_snapshots or annotated_frame is None:
             return
+        snap = annotated_frame.copy()
+        header_text = f'ID #{marker_id} | {label} | {geo_str}'
+        cv2.putText(
+            snap,
+            header_text,
+            (12, 28),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.7,
+            (0, 255, 255),
+            2,
+            cv2.LINE_AA,
+        )
+        out_path = os.path.join(self.snapshot_dir, f'weed_id_{marker_id}.jpg')
+        cv2.imwrite(out_path, snap)
+
+    def _append_weed_markers(self, wx: float, wy: float, wz: float, label: str, gps_tuple, annotated_frame):
+        if self._is_too_close_to_existing(wx, wy):
+            return False
 
         self.placed_points_xy.append((wx, wy))
         if gps_tuple is not None:
@@ -175,20 +249,21 @@ class WeedDetectorNode(Node):
         else:
             geo_str = 'GPS: N/A'
 
+        marker_id = self.next_marker_id
+        self.next_marker_id += 2
         zero_stamp = rclpy.time.Time().to_msg()
 
-        # 1. Red sphere marker at detected position
+        # 1. Marker at detected position
         sphere = Marker()
         sphere.header.frame_id = self.world_frame
         sphere.header.stamp = zero_stamp
         sphere.ns = 'weed_points'
-        sphere.id = self.next_marker_id
-        self.next_marker_id += 1
+        sphere.id = marker_id
         sphere.type = Marker.CUBE
         sphere.action = Marker.ADD
         sphere.pose.position.x = float(wx)
         sphere.pose.position.y = float(wy)
-        sphere.pose.position.z = float(wz) 
+        sphere.pose.position.z = float(wz)
         sphere.pose.orientation.w = 1.0
         sphere.scale.x = 0.08
         sphere.scale.y = 0.08
@@ -198,13 +273,12 @@ class WeedDetectorNode(Node):
         sphere.color.b = 0.0
         sphere.color.a = 0.95
 
-        # 2. Text marker showing class + geotag above the red sphere
+        # 2. Text marker showing ID + class + geotag above the marker
         text_marker = Marker()
         text_marker.header.frame_id = self.world_frame
         text_marker.header.stamp = zero_stamp
         text_marker.ns = 'weed_geotags'
-        text_marker.id = self.next_marker_id
-        self.next_marker_id += 1
+        text_marker.id = marker_id + 1
         text_marker.type = Marker.TEXT_VIEW_FACING
         text_marker.action = Marker.ADD
         text_marker.pose.position.x = float(wx)
@@ -216,11 +290,12 @@ class WeedDetectorNode(Node):
         text_marker.color.g = 1.0
         text_marker.color.b = 1.0
         text_marker.color.a = 1.0
-        text_marker.text = f'{label} [{geo_str}]'
+        text_marker.text = f'#{marker_id} {label} [{geo_str}]'
 
         self.marker_array.markers.append(sphere)
         self.marker_array.markers.append(text_marker)
-        self.marker_pub.publish(self.marker_array)
+        self._save_marker_snapshot(annotated_frame, marker_id, label, geo_str)
+        return True
 
     def vision_callback(self):
         if self.cap is None or not self.cap.isOpened():
@@ -245,10 +320,7 @@ class WeedDetectorNode(Node):
             gps_snapshot = self.latest_gps
 
         # Run YOLO inference
-        # Run YOLO inference
-        t0 = time.perf_counter()
         results = self.model(frame, conf=self.conf_threshold, device=self.device, verbose=False)
-        #self.get_logger().info(f'Infer ({self.device}): {(time.perf_counter() - t0)*1000:.1f} ms')
         annotated = frame.copy()
         marker_added = False
 
@@ -288,12 +360,10 @@ class WeedDetectorNode(Node):
                 if cam_xyz is not None:
                     world_xyz = self._transform_to_world(cam_xyz, stamp)
                     if world_xyz is not None:
-                        before_count = len(self.marker_array.markers)
-                        self._append_weed_markers(
+                        if self._append_weed_markers(
                             world_xyz[0], world_xyz[1], world_xyz[2],
-                            cls_name, gps_snapshot, stamp,
-                        )
-                        if len(self.marker_array.markers) > before_count:
+                            cls_name, gps_snapshot, annotated,
+                        ):
                             marker_added = True
 
         if marker_added:
@@ -305,6 +375,7 @@ class WeedDetectorNode(Node):
         self.annot_pub.publish(annot_msg)
 
     def destroy_node(self):
+        self._stop_event.set()
         if self.cap is not None:
             self.cap.release()
         super().destroy_node()
