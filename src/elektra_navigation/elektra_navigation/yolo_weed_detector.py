@@ -8,7 +8,9 @@ import cv2
 from cv_bridge import CvBridge
 from geometry_msgs.msg import PointStamped
 import rclpy
+from rclpy.callback_groups import MutuallyExclusiveCallbackGroup
 from rclpy.duration import Duration
+from rclpy.executors import MultiThreadedExecutor
 from rclpy.node import Node
 from rclpy.time import Time
 from tf2_geometry_msgs import do_transform_point
@@ -50,9 +52,13 @@ class WeedDetectorNode(Node):
         self.declare_parameter('robot_base_frame', 'base_link')
         self.declare_parameter('marker_z_offset_m', 0.25)
         self.declare_parameter('encoder_topic', '/encoders')
-        self.declare_parameter('stationary_hold_sec', 1.2)
+        self.declare_parameter('stationary_hold_sec', 0.8)
         self.declare_parameter('wheel_vel_threshold', 0.08)
         self.declare_parameter('encoder_epsilon', 1e-3)
+        # /encoders silent for longer than this => treat robot as MOVING/unknown
+        self.declare_parameter('encoder_timeout_sec', 0.5)
+        # Phone->Wi-Fi->laptop delay. A frame only counts if it was captured after the stop began.
+        self.declare_parameter('camera_latency_sec', 0.4)
 
         # Share GPS (NMEA over TCP from phone hotspot)
         self.declare_parameter('gps_host', '10.64.86.172')
@@ -108,6 +114,8 @@ class WeedDetectorNode(Node):
         self.stationary_hold_sec = float(self.get_parameter('stationary_hold_sec').value)
         self.encoder_epsilon = float(self.get_parameter('encoder_epsilon').value)
         self.wheel_vel_threshold = float(self.get_parameter('wheel_vel_threshold').value)
+        self.encoder_timeout_sec = float(self.get_parameter('encoder_timeout_sec').value)
+        self.camera_latency_sec = float(self.get_parameter('camera_latency_sec').value)
 
         # --- Publishers & TF2 ---
         self.raw_pub = self.create_publisher(Image, '/camera/image_raw', 5)
@@ -122,9 +130,11 @@ class WeedDetectorNode(Node):
         self.get_logger().info(f'Loading YOLO model from {model_path}...')
         self.model = YOLO(model_path)
 
-        self.cap = cv2.VideoCapture(self.video_url)
-        if not self.cap.isOpened():
-            self.get_logger().warn(f'Could not initially open stream: {self.video_url}')
+        # Latest camera frame, filled by a background thread (see _capture_loop)
+        self.frame_lock = threading.Lock()
+        self._latest_frame = None
+        self._latest_frame_t = 0.0      # time.monotonic() when the frame reached this node
+        self._last_infer_frame_t = None
 
         self.gps_lock = threading.Lock()
         self.latest_gps = None  # Tuple of (lat, lon) or None
@@ -135,22 +145,35 @@ class WeedDetectorNode(Node):
         self.next_weed_num = 1
         self.placed_points_xy = []  # Avoid spamming duplicate markers on the same weed
 
+        # --- Motion state (all guarded by encoder_lock) ---
         self.encoder_lock = threading.Lock()
-        self.last_encoder_vals = None
-        self.stationary_since = None
+        self.anchor_pos = None          # wheel positions when the current rest period began
+        self.stationary_since = None    # monotonic time the current rest period began
+        self.last_encoder_time = None   # monotonic time of last /encoders message
+        self.motion_epoch = 0           # +1 on EVERY detected movement / encoder dropout
+
+        # Separate callback groups so /encoders is processed while YOLO is running
+        # (requires MultiThreadedExecutor in main()).
+        self.enc_cb_group = MutuallyExclusiveCallbackGroup()
+        self.vision_cb_group = MutuallyExclusiveCallbackGroup()
 
         self.encoder_sub = self.create_subscription(
             JointState,
             self.encoder_topic,
             self._encoder_callback,
             10,
+            callback_group=self.enc_cb_group,
         )
 
         period = 1.0 / max(1.0, float(self.get_parameter('process_fps').value))
-        self.vision_timer = self.create_timer(period, self.vision_callback)
+        self.vision_timer = self.create_timer(
+            period, self.vision_callback, callback_group=self.vision_cb_group)
 
         self.gps_thread = threading.Thread(target=self._gps_tcp_loop, daemon=True)
         self.gps_thread.start()
+
+        self.capture_thread = threading.Thread(target=self._capture_loop, daemon=True)
+        self.capture_thread.start()
 
     def _parse_nmea_sentence(self, line: str):
         line = line.strip()
@@ -251,6 +274,30 @@ class WeedDetectorNode(Node):
                 return True
         return False
 
+    def _capture_loop(self):
+        """Continuously drain the MJPEG stream so we always hold the NEWEST frame.
+        (cap.read() inside a timer returns old buffered frames and can block the executor.)"""
+        cap = None
+        while rclpy.ok() and not self._stop_event.is_set():
+            if cap is None or not cap.isOpened():
+                cap = cv2.VideoCapture(self.video_url)
+                if not cap.isOpened():
+                    self.get_logger().warn(f'Could not open stream: {self.video_url}')
+                    time.sleep(1.0)
+                    continue
+            ret, frame = cap.read()
+            if not ret or frame is None:
+                self.get_logger().warn('Failed to read frame from IP Webcam stream; reconnecting...')
+                cap.release()
+                cap = None
+                time.sleep(0.5)
+                continue
+            with self.frame_lock:
+                self._latest_frame = frame
+                self._latest_frame_t = time.monotonic()
+        if cap is not None:
+            cap.release()
+
     def _encoder_callback(self, msg: JointState):
         target_joints = ('left_wheel_joint', 'right_wheel_joint')
         indices = []
@@ -271,24 +318,46 @@ class WeedDetectorNode(Node):
 
         now = time.monotonic()
         with self.encoder_lock:
-            pos_moved = (
-                self.last_encoder_vals is not None
-                and len(pos_vals) == len(self.last_encoder_vals)
-                and any(abs(a - b) > self.encoder_epsilon for a, b in zip(pos_vals, self.last_encoder_vals))
-            )
-            vel_moving = any(v > self.wheel_vel_threshold for v in vel_vals)
-            self.last_encoder_vals = pos_vals
+            moving = any(v > self.wheel_vel_threshold for v in vel_vals)
 
-            if pos_moved or vel_moving:
-                self.stationary_since = None
+            # Encoder silent for too long => we cannot know what the wheels did: count as movement.
+            if (self.last_encoder_time is not None
+                    and (now - self.last_encoder_time) > self.encoder_timeout_sec):
+                moving = True
+
+            # Compare against the position where the rest period STARTED (not the previous
+            # message), so slow creep below epsilon-per-message is still detected.
+            if self.anchor_pos is None or len(self.anchor_pos) != len(pos_vals):
+                moving = True
+            elif any(abs(a - b) > self.encoder_epsilon for a, b in zip(pos_vals, self.anchor_pos)):
+                moving = True
+
+            self.last_encoder_time = now
+
+            if moving:
+                self.anchor_pos = pos_vals
+                self.stationary_since = None   # timer restarts from zero
+                self.motion_epoch += 1         # invalidates any in-flight inference
             elif self.stationary_since is None:
                 self.stationary_since = now
 
-    def _is_robot_settled(self) -> bool:
+    def _settle_state(self):
+        """Return (settled, epoch, stationary_since) as one atomic snapshot."""
+        now = time.monotonic()
         with self.encoder_lock:
-            if self.stationary_since is None:
-                return False
-            return (time.monotonic() - self.stationary_since) >= self.stationary_hold_sec
+            epoch = self.motion_epoch
+            fresh = (self.last_encoder_time is not None
+                     and (now - self.last_encoder_time) <= self.encoder_timeout_sec)
+            if not fresh or self.stationary_since is None:
+                return False, epoch, None
+            settled = (now - self.stationary_since) >= self.stationary_hold_sec
+            return settled, epoch, self.stationary_since
+
+    def _still_settled(self, epoch: int) -> bool:
+        """True only if the robot has been still for the full hold AND has not moved
+        at all since `epoch` was captured."""
+        settled, cur_epoch, _ = self._settle_state()
+        return settled and cur_epoch == epoch
 
     def _save_marker_snapshot(
             self,
@@ -391,15 +460,17 @@ class WeedDetectorNode(Node):
         self._save_marker_snapshot(annotated_frame, weed_num, label, geo_str, gps_tuple=gps_tuple, world_xyz=(wx, wy, wz),)
         return True
 
-    def vision_callback(self):
-        if self.cap is None or not self.cap.isOpened():
-            self.cap = cv2.VideoCapture(self.video_url)
-            if not self.cap.isOpened():
-                return
+    def _publish_passthrough(self, frame, stamp):
+        msg = self.bridge.cv2_to_imgmsg(frame, encoding='bgr8')
+        msg.header.stamp = stamp
+        msg.header.frame_id = self.camera_frame
+        self.annot_pub.publish(msg)
 
-        ret, frame = self.cap.read()
-        if not ret or frame is None:
-            self.get_logger().warn('Failed to read frame from IP Webcam stream.')
+    def vision_callback(self):
+        with self.frame_lock:
+            frame = self._latest_frame
+            frame_t = self._latest_frame_t
+        if frame is None:
             return
 
         stamp = self.get_clock().now().to_msg()
@@ -410,21 +481,30 @@ class WeedDetectorNode(Node):
         raw_msg.header.frame_id = self.camera_frame
         self.raw_pub.publish(raw_msg)
 
+        # ---- GATE 1: full hold time elapsed, and frame captured AFTER the stop began ----
+        settled, epoch, since = self._settle_state()
+        frame_after_stop = (since is not None
+                            and (frame_t - self.camera_latency_sec) >= since)
+        if not (settled and frame_after_stop):
+            self._publish_passthrough(frame, stamp)   # driving: clean frame, no model, no markers
+            return
+
+        if frame_t == self._last_infer_frame_t:       # don't re-run on the same frame
+            return
+        self._last_infer_frame_t = frame_t
+
         with self.gps_lock:
             gps_snapshot = self.latest_gps
 
-        if not self._is_robot_settled():
-            annot_msg = self.bridge.cv2_to_imgmsg(frame, encoding='bgr8')
-            annot_msg.header.stamp = stamp
-            annot_msg.header.frame_id = self.camera_frame
-            self.annot_pub.publish(annot_msg)
+        # Run YOLO inference (slow on CPU; /encoders keeps being processed in another thread)
+        results = self.model(frame, conf=self.conf_threshold, device=self.device, verbose=False)
+
+        # ---- GATE 2: did the wheels move at all while the model was running? ----
+        if not self._still_settled(epoch):
+            self._publish_passthrough(frame, stamp)
             return
 
-        # Run YOLO inference
-        results = self.model(frame, conf=self.conf_threshold, device=self.device, verbose=False)
-        annotated = frame.copy()
-        marker_added = False
-
+        detections = []
         for r in results:
             if r.boxes is None:
                 continue
@@ -432,64 +512,77 @@ class WeedDetectorNode(Node):
             for box in r.boxes:
                 cls_id = int(box.cls[0].item())
                 cls_name = str(names.get(cls_id, cls_id))
-                conf = float(box.conf[0].item())
-
                 if self.target_class and self.target_class not in cls_name.lower():
                     continue
-
                 x1, y1, x2, y2 = box.xyxy[0].tolist()
-                u_center = 0.5 * (x1 + x2)
-                v_bottom = y2  # Bottom of bounding box sits closer to ground contact
+                detections.append((x1, y1, x2, y2, cls_name, float(box.conf[0].item())))
 
-                # Draw red box and geotag text on annotated frame
-                cv2.rectangle(annotated, (int(x1), int(y1)), (int(x2), int(y2)), (0, 0, 255), 2)
-                gps_txt = (
-                    f'{gps_snapshot[0]:.5f},{gps_snapshot[1]:.5f}'
-                    if gps_snapshot is not None else 'NO GPS'
-                )
-                cv2.putText(
-                    annotated,
-                    f'{cls_name} {conf:.2f} | {gps_txt}',
-                    (int(x1), max(20, int(y1) - 8)),
-                    cv2.FONT_HERSHEY_SIMPLEX,
-                    0.5,
-                    (0, 0, 255),
-                    2,
-                )
+        annotated = frame.copy()
+        marker_added = False
+        aborted = False
 
-                if self._is_robot_settled():
-                    robot_xyz = self._transform_to_world((0.0, 0.0, 0.0), stamp)
-                    if robot_xyz is not None:
-                        marker_z = robot_xyz[2] + self.marker_z_offset
-                        if self._append_weed_markers(
-                            robot_xyz[0], robot_xyz[1], marker_z,
-                            cls_name, gps_snapshot, annotated,
-                        ):
-                            marker_added = True
+        for x1, y1, x2, y2, cls_name, conf in detections:
+            # ---- GATE 3: re-check before drawing / each marker ----
+            if not self._still_settled(epoch):
+                aborted = True
+                break
+
+            cv2.rectangle(annotated, (int(x1), int(y1)), (int(x2), int(y2)), (0, 0, 255), 2)
+            gps_txt = (
+                f'{gps_snapshot[0]:.5f},{gps_snapshot[1]:.5f}'
+                if gps_snapshot is not None else 'NO GPS'
+            )
+            cv2.putText(
+                annotated,
+                f'{cls_name} {conf:.2f} | {gps_txt}',
+                (int(x1), max(20, int(y1) - 8)),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.5,
+                (0, 0, 255),
+                2,
+            )
+
+            robot_xyz = self._transform_to_world((0.0, 0.0, 0.0), stamp)  # may block up to 0.15 s
+
+            # ---- GATE 4: re-check right before committing the marker ----
+            if not self._still_settled(epoch):
+                aborted = True
+                break
+
+            if robot_xyz is not None:
+                marker_z = robot_xyz[2] + self.marker_z_offset
+                if self._append_weed_markers(
+                    robot_xyz[0], robot_xyz[1], marker_z,
+                    cls_name, gps_snapshot, annotated,
+                ):
+                    marker_added = True
 
         if marker_added:
             self.marker_pub.publish(self.marker_array)
 
-        annot_msg = self.bridge.cv2_to_imgmsg(annotated, encoding='bgr8')
-        annot_msg.header.stamp = stamp
-        annot_msg.header.frame_id = self.camera_frame
-        self.annot_pub.publish(annot_msg)
+        if aborted:
+            self._publish_passthrough(frame, stamp)   # robot moved: show clean frame
+        else:
+            self._publish_passthrough(annotated, stamp)
 
     def destroy_node(self):
         self._stop_event.set()
-        if self.cap is not None:
-            self.cap.release()
+        if self.capture_thread.is_alive():
+            self.capture_thread.join(timeout=2.0)
         super().destroy_node()
 
 
 def main(args=None):
     rclpy.init(args=args)
     node = WeedDetectorNode()
+    executor = MultiThreadedExecutor(num_threads=4)
+    executor.add_node(node)
     try:
-        rclpy.spin(node)
+        executor.spin()
     except KeyboardInterrupt:
         pass
     finally:
+        executor.shutdown()
         node.destroy_node()
         if rclpy.ok():
             rclpy.shutdown()
