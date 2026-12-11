@@ -1,5 +1,6 @@
 import math
 import threading
+import time
 import urllib.request
 import json
 
@@ -25,7 +26,8 @@ class WeedDetectorNode(Node):
 
         # --- Parameters (tune these to your setup) ---
         self.declare_parameter('ip_webcam_base_url', 'http://10.64.86.172:8080')
-        self.declare_parameter('model_path', '/home/codebyaadeeb/weed_models/best.pt')
+        self.declare_parameter('model_path', '/home/codebyaadeeb/weed_models/best_openvino_model')
+        self.declare_parameter('device', 'GPU')
         self.declare_parameter('conf_threshold', 0.45)
         self.declare_parameter('target_class_name', '')  # Leave empty to accept all classes in model
         self.declare_parameter('camera_frame', 'camera_link')
@@ -47,6 +49,7 @@ class WeedDetectorNode(Node):
         self.video_url = f'{base_url}/video'
         self.sensors_url = f'{base_url}/sensors.json?sense=gps'
         model_path = self.get_parameter('model_path').value
+        self.device = str(self.get_parameter('device').value)
         self.conf_threshold = float(self.get_parameter('conf_threshold').value)
         self.target_class = self.get_parameter('target_class_name').value.strip().lower()
         self.camera_frame = self.get_parameter('camera_frame').value
@@ -147,7 +150,7 @@ class WeedDetectorNode(Node):
             transform = self.tf_buffer.lookup_transform(
                 self.world_frame,
                 self.camera_frame,
-                Time.from_msg(stamp),
+                Time(),
                 timeout=Duration(seconds=0.15),
             )
             world_pt = do_transform_point(pt, transform)
@@ -172,18 +175,20 @@ class WeedDetectorNode(Node):
         else:
             geo_str = 'GPS: N/A'
 
+        zero_stamp = rclpy.time.Time().to_msg()
+
         # 1. Red sphere marker at detected position
         sphere = Marker()
         sphere.header.frame_id = self.world_frame
-        sphere.header.stamp = stamp
+        sphere.header.stamp = zero_stamp
         sphere.ns = 'weed_points'
         sphere.id = self.next_marker_id
         self.next_marker_id += 1
-        sphere.type = Marker.SPHERE
+        sphere.type = Marker.CUBE
         sphere.action = Marker.ADD
         sphere.pose.position.x = float(wx)
         sphere.pose.position.y = float(wy)
-        sphere.pose.position.z = float(wz)
+        sphere.pose.position.z = float(wz) 
         sphere.pose.orientation.w = 1.0
         sphere.scale.x = 0.08
         sphere.scale.y = 0.08
@@ -196,7 +201,7 @@ class WeedDetectorNode(Node):
         # 2. Text marker showing class + geotag above the red sphere
         text_marker = Marker()
         text_marker.header.frame_id = self.world_frame
-        text_marker.header.stamp = stamp
+        text_marker.header.stamp = zero_stamp
         text_marker.ns = 'weed_geotags'
         text_marker.id = self.next_marker_id
         self.next_marker_id += 1
@@ -206,7 +211,7 @@ class WeedDetectorNode(Node):
         text_marker.pose.position.y = float(wy)
         text_marker.pose.position.z = float(wz) + 0.14
         text_marker.pose.orientation.w = 1.0
-        text_marker.scale.z = 0.07
+        text_marker.scale.z = 0.03
         text_marker.color.r = 1.0
         text_marker.color.g = 1.0
         text_marker.color.b = 1.0
@@ -240,7 +245,10 @@ class WeedDetectorNode(Node):
             gps_snapshot = self.latest_gps
 
         # Run YOLO inference
-        results = self.model(frame, conf=self.conf_threshold, verbose=False)
+        # Run YOLO inference
+        t0 = time.perf_counter()
+        results = self.model(frame, conf=self.conf_threshold, device=self.device, verbose=False)
+        #self.get_logger().info(f'Infer ({self.device}): {(time.perf_counter() - t0)*1000:.1f} ms')
         annotated = frame.copy()
         marker_added = False
 

@@ -25,7 +25,7 @@
   </collision>
 </link>
 
-<link name="camera_link_1">
+<link name="camera_link">
   <inertial>
     <origin xyz="0.0003922954786392194 -1.3877787807814457e-17 0.004984323867481016" rpy="0 0 0"/>
     <mass value="0.017717115955702946"/>
@@ -112,7 +112,7 @@
 <joint name="camera_joint" type="fixed">
   <origin xyz="-0.0255 0.069 0.14336" rpy="0 0 0"/>
   <parent link="base_link"/>
-  <child link="camera_link_1"/>
+  <child link="camera_link"/>
 </joint>
 <!--
 <joint name="vl53l0x_joint" type="revolute">
