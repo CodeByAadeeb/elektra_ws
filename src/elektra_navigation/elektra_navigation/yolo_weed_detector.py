@@ -39,7 +39,7 @@ class WeedDetectorNode(Node):
 
         # --- Parameters (tune these to your setup) ---
         self.declare_parameter('ip_webcam_base_url', 'http://10.64.86.172:8080')
-        self.declare_parameter('model_path', '/home/codebyaadeeb/weed_models/best_openvino_model')
+        self.declare_parameter('model_path', '/home/codebyaadeeb/Downloads/corn_weed_best.pt')
         self.declare_parameter('device', 'GPU')
         self.declare_parameter('conf_threshold', 0.45)
         self.declare_parameter('target_class_name', '')  # Leave empty to accept all classes in model
@@ -54,6 +54,7 @@ class WeedDetectorNode(Node):
         # Evidence snapshots per added marker
         self.declare_parameter('save_snapshots', True)
         self.declare_parameter('snapshot_dir', '/tmp/weed_snapshots')
+        self.declare_parameter('ignored_class_substrings', ['crop'])
 
         # Camera intrinsics (replace with your phone's calibrated values)
         self.declare_parameter('fx', 3297.0)
@@ -72,6 +73,8 @@ class WeedDetectorNode(Node):
         self.device = str(self.get_parameter('device').value)
         self.conf_threshold = float(self.get_parameter('conf_threshold').value)
         self.target_class = str(self.get_parameter('target_class_name').value).strip().lower()
+        raw_ignored = self.get_parameter('ignored_class_substrings').value
+        self.ignored_classes = [str(s).strip().lower() for s in raw_ignored if str(s).strip()]
         self.camera_frame = str(self.get_parameter('camera_frame').value)
         self.world_frame = str(self.get_parameter('world_frame').value)
 
@@ -331,17 +334,20 @@ class WeedDetectorNode(Node):
             for box in r.boxes:
                 cls_id = int(box.cls[0].item())
                 cls_name = str(names.get(cls_id, cls_id))
-                conf = float(box.conf[0].item())
-
-                if self.target_class and self.target_class not in cls_name.lower():
+                cls_lower = cls_name.lower()
+                if self.target_class and self.target_class not in cls_lower:
                     continue
+
+                is_weed = not any(sub in cls_lower for sub in self.ignored_classes)
+                box_color = (0, 0, 255) if is_weed else (0, 200, 0)  # Red for weeds, green for crop
+                conf = float(box.conf[0].item())
 
                 x1, y1, x2, y2 = box.xyxy[0].tolist()
                 u_center = 0.5 * (x1 + x2)
                 v_bottom = y2  # Bottom of bounding box sits closer to ground contact
 
-                # Draw red box and geotag text on annotated frame
-                cv2.rectangle(annotated, (int(x1), int(y1)), (int(x2), int(y2)), (0, 0, 255), 2)
+                # Draw colored box (red for weed, green for crop) and geotag text
+                cv2.rectangle(annotated, (int(x1), int(y1)), (int(x2), int(y2)), box_color, 2)
                 gps_txt = (
                     f'{gps_snapshot[0]:.5f},{gps_snapshot[1]:.5f}'
                     if gps_snapshot is not None else 'NO GPS'
@@ -352,19 +358,20 @@ class WeedDetectorNode(Node):
                     (int(x1), max(20, int(y1) - 8)),
                     cv2.FONT_HERSHEY_SIMPLEX,
                     0.5,
-                    (0, 0, 255),
+                    box_color,
                     2,
                 )
 
-                cam_xyz = self._pixel_to_ground_camera_point(u_center, v_bottom)
-                if cam_xyz is not None:
-                    world_xyz = self._transform_to_world(cam_xyz, stamp)
-                    if world_xyz is not None:
-                        if self._append_weed_markers(
-                            world_xyz[0], world_xyz[1], world_xyz[2],
-                            cls_name, gps_snapshot, annotated,
-                        ):
-                            marker_added = True
+                if is_weed:
+                    cam_xyz = self._pixel_to_ground_camera_point(u_center, v_bottom)
+                    if cam_xyz is not None:
+                        world_xyz = self._transform_to_world(cam_xyz, stamp)
+                        if world_xyz is not None:
+                            if self._append_weed_markers(
+                                world_xyz[0], world_xyz[1], world_xyz[2],
+                                cls_name, gps_snapshot, annotated,
+                            ):
+                                marker_added = True
 
         if marker_added:
             self.marker_pub.publish(self.marker_array)
